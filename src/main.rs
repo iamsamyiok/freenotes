@@ -3,6 +3,8 @@
 // 浏览器渲染不依赖 GPU/OpenGL — RDP/服务器/裸机全可用
 // API: /api/notes /api/note /api/save /api/delete /api/sync /api/kb /api/kbfile /api/status
 // ============================================================
+#![cfg_attr(all(not(debug_assertions), windows), windows_subsystem = "windows")]
+
 mod gitee;
 mod gui;
 mod sync;
@@ -90,11 +92,20 @@ pub fn stamp_now() -> String {
 
 // ---------------- 同步全链(kb 镜像 + notes 双向 + 删除同步) ----------------
 
-pub fn sync_all(g: &Gitee, report: &mut Vec<String>) -> Result<(), String> {
+#[derive(PartialEq, Clone, Copy)]
+pub enum SyncMode {
+    Both, // 上传+下载
+    Push, // 仅上传: 本地新/本地改 → 云端 + 删除同步
+    Pull, // 仅下载: 远端新/远端改 → 本地 + kb 镜像
+}
+
+pub fn sync_all(g: &Gitee, report: &mut Vec<String>, mode: SyncMode) -> Result<(), String> {
     let mut state = load_state();
     std::fs::create_dir_all(notes_local_dir()).ok();
 
-    mirror_kb(g)?;
+    if mode != SyncMode::Push {
+        mirror_kb(g)?;
+    }
 
     let remote = g.list_dir(NOTES_DIR)?;
     let mut remote_map: BTreeMap<String, (String, u64)> = BTreeMap::new();
@@ -127,11 +138,14 @@ pub fn sync_all(g: &Gitee, report: &mut Vec<String>) -> Result<(), String> {
         }
         let st = state.get(server_name).cloned();
         match st {
-            None => {
+            None if mode != SyncMode::Push => {
                 let content = g.get_file(NOTES_DIR, server_name)?;
                 std::fs::write(&local_path, &content).map_err(|e| format!("写 {} 失败: {}", server_name, e))?;
                 set_state(&mut state, server_name, sha, &content);
                 pulled += 1;
+            }
+            None => {
+                // Push 模式: 远端有本地无 → 视为仅云端文件, 跳过不动
             }
             Some(e) => {
                 let local_content = std::fs::read_to_string(&local_path).unwrap_or_default();
@@ -145,7 +159,7 @@ pub fn sync_all(g: &Gitee, report: &mut Vec<String>) -> Result<(), String> {
                     }
                     set_state(&mut state, &sname, &nsha, &local_content);
                     pushed += 1;
-                } else if *sha != e.remote_sha {
+                } else if *sha != e.remote_sha && mode != SyncMode::Push {
                     let content = g.get_file(NOTES_DIR, server_name)?;
                     std::fs::write(&local_path, &content).ok();
                     set_state(&mut state, server_name, sha, &content);
@@ -268,29 +282,46 @@ fn mirror_kb(g: &Gitee) -> Result<(), String> {
     Ok(())
 }
 
+
 fn main() {
     let argv: Vec<String> = std::env::args().collect();
-    // --sync 模式: 无窗口直跑同步(自动化/服务器)
+
+    // --sync [push|pull]: 无界面同步(GUI 子系统下输出落 last_sync.log)
     if argv.iter().any(|a| a == "--sync") {
+        let mode = if argv.iter().any(|a| a == "push") {
+            SyncMode::Push
+        } else if argv.iter().any(|a| a == "pull") {
+            SyncMode::Pull
+        } else {
+            SyncMode::Both
+        };
         let token = load_token();
         if token.is_empty() {
-            eprintln!("错误: 未配置令牌(先启动一次, 在设置窗口保存)");
+            write_sync_log("失败: 未配置令牌");
             std::process::exit(2);
         }
         let g = Gitee::new(token);
         let mut report = Vec::new();
         std::fs::create_dir_all(notes_local_dir()).ok();
-        match sync_all(&g, &mut report) {
-            Ok(_) => println!("同步完成: {}", report.join("; ")),
+        match sync_all(&g, &mut report, mode) {
+            Ok(_) => write_sync_log(&format!("同步完成: {}", report.join("; "))),
             Err(e) => {
-                eprintln!("同步失败: {}", e);
+                write_sync_log(&format!("同步失败: {}", e));
                 std::process::exit(1);
             }
         }
         std::process::exit(0);
     }
 
+    // 默认: 原生 GUI
     std::fs::create_dir_all(notes_local_dir()).ok();
     std::fs::create_dir_all(kb_local_dir()).ok();
     gui::register_and_run();
+}
+
+fn write_sync_log(msg: &str) {
+    // GUI 子系统下没有控制台, 落文件供自动化读取
+    let p = sync::home().join(".freenotes/last_sync.log");
+    let _ = std::fs::create_dir_all(p.parent().unwrap());
+    let _ = std::fs::write(&p, msg);
 }
