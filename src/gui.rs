@@ -108,7 +108,11 @@ extern "system" {
 #[link(name = "gdi32")]
 extern "system" {
     fn DeleteObject(o: isize) -> i32;
+    fn CreateSolidBrush(color: u32) -> isize;
+    fn GetStockObject(i: i32) -> isize;
+    fn SetTextColor(hdc: isize, color: u32) -> i32;
 }
+
 use std::ffi::c_void;
 #[repr(C)]
 struct WNDCLASSW {
@@ -145,6 +149,12 @@ fn from_wide(buf: &[u16]) -> String {
     let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..len])
 }
+
+// ---- 颜色 ----
+const CLR_BG: u32 = 0x00F8F7F7; // COLORREF 是 0x00BBGGRR
+const CLR_TEXT_GRAY: u32 = 0x008E8E8E; // RGB 142,142,142 → COLORREF 8E8E8E
+static mut HBR_BG: isize = 0;
+static mut HBR_WHITE: isize = 0;
 
 // ---- 应用状态 ----
 static mut HMAIN: HWND = 0;
@@ -202,9 +212,15 @@ unsafe fn reload_sidebar() {
     let names = crate::scan_notes();
     SendMessageW(HSIDEBAR, LB_RESETCONTENT, 0, 0);
     for (name, mtime) in names.iter() {
-        let title = name.trim_end_matches(".md").to_string();
-        let line = format!("{}   {}", title, crate::fmt_time(mtime));
-        SendMessageW(HSIDEBAR, LB_ADDSTRING, 0, wstr(&line).as_ptr() as LPARAM);
+        let base = name.trim_end_matches(".md");
+        let title = match base.split_once('_') {
+            Some((_, rest)) => match rest.split_once('_') {
+                Some((_, t)) => t.to_string(),
+                None => base.to_string(),
+            },
+            None => base.to_string(),
+        };
+        SendMessageW(HSIDEBAR, LB_ADDSTRING, 0, wstr(&title).as_ptr() as LPARAM);
     }
     NOTE_NAMES = names.iter().map(|(n, _)| n.clone()).collect();
 }
@@ -258,12 +274,12 @@ unsafe extern "system" fn main_wnd_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             create_ctl("BUTTON", "💾 保存", BS_PUSHBUTTON | WS_CHILD | WS_VISIBLE, 0, h, 148, 10, 88, 30, ID_SAVE);
             create_ctl("BUTTON", "⚙ 设置", BS_PUSHBUTTON | WS_CHILD | WS_VISIBLE, 0, h, 240, 10, 88, 30, ID_SETTINGS);
             HSIDEBAR = create_ctl(
-                "LISTBOX", "", LBS_NOTIFY | LBS_HASSTRINGS | WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_BORDER,
+                "LISTBOX", "", LBS_NOTIFY | LBS_HASSTRINGS | WS_CHILD | WS_VISIBLE | WS_VSCROLL,
                 0, h, 10, TOP_H + 2, SIDEBAR_W, 520, ID_SIDEBAR,
             );
             HCONTENT = create_ctl(
-                "EDIT", "", ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL | WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL | WS_BORDER,
-                WS_EX_CLIENTEDGE, h, 10 + SIDEBAR_W + 8, TOP_H + 2, 620, 520, ID_CONTENT,
+                "EDIT", "", ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL | WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL,
+                0, h, 10 + SIDEBAR_W + 8, TOP_H + 2, 620, 520, ID_CONTENT,
             );
             HSTATUS = create_ctl("STATIC", "就绪", SS_LEFT | WS_CHILD | WS_VISIBLE, 0, h, 10, 596, 400, 22, ID_STATUS);
             for id in [ID_SIDEBAR, ID_CONTENT, ID_STATUS, ID_TOGGLE, ID_NEW, ID_SAVE, ID_SETTINGS] {
@@ -462,6 +478,9 @@ pub fn register_and_run() {
             RegisterClassW(&wc);
         }
         HFONT_G = CreateFontW(-15, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, wstr("Microsoft YaHei").as_ptr());
+        // 窗体底色: 暖白
+        HBR_BG = CreateSolidBrush(0x00F8F7F7);
+        HBR_WHITE = CreateSolidBrush(0x00FFFFFF);
 
         HMAIN = CreateWindowExW(
             0,
