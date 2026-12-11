@@ -40,6 +40,9 @@
     "windows": {
       "nsis": {
         "displayLanguageSelector": false
+      },
+      "webviewInstallMode": {
+        "type": "embedBootstrapper"
       }
     },
     "icon": [
