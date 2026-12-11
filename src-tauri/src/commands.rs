@@ -1,4 +1,5 @@
-use crate::{AppState,config::{self,AppConfig},db::Database,gitee::GiteeClient,sync};
+use crate::{AppState,config::{self,AppConfig},db::Database,gitee::{GiteeClient,self},sync};
+use serde_json::json;
 use serde::{Deserialize,Serialize};
 use std::{fs,path::{Path,PathBuf}};
 use tauri::{AppHandle,Manager};
@@ -107,3 +108,75 @@ fn is_text_name(n:&str)->bool{let x=n.rsplit('.').next().unwrap_or("").to_lowerc
 #[tauri::command]pub async fn sync_now(app:AppHandle)->Result<String,String>{sync::run_sync(&app,sync::SyncDirection::Both).await.map_err(|e|e.to_string())}
 
 #[tauri::command]pub fn confirm_close(app:AppHandle){let s=app.state::<crate::AppState>();s.close_notify.notify_one();}
+
+// ---------------- 云端文件操作(v2.3: 文件树三态合并 + 单文件上传/下载) ----------------
+
+#[derive(Serialize)]
+pub struct CloudItem { name:String, sha:String, size:u64, state:String } // local | remote | dual
+
+#[tauri::command]pub async fn list_cloud(app:AppHandle)->Result<Vec<CloudItem>,String>{
+    let s=app.state::<AppState>();let c=s.config.lock().map_err(|e|e.to_string())?.clone();
+    let api=sync::client(&app).map_err(|e|e.to_string())?;
+    let remote=api.list_dir(&c.gitee_path).await.map_err(|e|e.to_string())?;
+    let root=root(&app)?;
+    let mut out=Vec::new();
+    for e in remote.iter().filter(|x|x.r#type.as_deref()==Some("file")) {
+        let name=e.name.clone(); let sha=e.sha.clone(); let size=e.size.unwrap_or(0);
+        let local_exists=root.join(&name).exists();
+        let state=if local_exists{"dual"}else{"remote"}.to_string();
+        out.push(CloudItem{name,sha,size,state});
+    }
+    // 本地独有文件也列出(state=local)
+    for e in WalkDir::new(&root).max_depth(1).into_iter().filter_map(Result::ok) {
+        let name=e.file_name().to_string_lossy().to_string();
+        if name.starts_with('.')||!e.file_type().is_file(){continue;}
+        if !out.iter().any(|x|x.name==name){out.push(CloudItem{name,sha:String::new(),size:e.metadata().map(|m|m.len()).unwrap_or(0),state:"local".into()});}
+    }
+    Ok(out)
+}
+
+#[tauri::command]pub async fn download_from_cloud(app:AppHandle,name:String)->Result<NoteData,String>{
+    let s=app.state::<AppState>();let c=s.config.lock().map_err(|e|e.to_string())?.clone();
+    let api=sync::client(&app).map_err(|e|e.to_string())?;
+    let resp=api.get_file(&format!("{}/{}",c.gitee_path.trim_matches('/'),name)).await.map_err(|e|e.to_string())?;
+    let bytes=gitee::decode_content(&resp).map_err(|e|e.to_string())?;
+    let p=safe(&root(&app)?,&name)?;
+    sync::atomic_write(&p,&bytes).map_err(|e|e.to_string())?;
+    // 记录同步基准: 远端拉取完成 → base=当前内容哈希, remote=云端 sha
+    let content=String::from_utf8(bytes).unwrap_or_default();
+    {
+        let s2=app.state::<AppState>();let db=s2.db.lock().map_err(|e|e.to_string())?;
+        db.conn.execute("INSERT INTO sync_state(relative_path,base_hash,remote_blob_sha,last_sync_time,local_exists,remote_exists) VALUES(?1,?2,?3,strftime('%s','now'),1,1) ON CONFLICT(relative_path) DO UPDATE SET base_hash=excluded.base_hash,remote_blob_sha=excluded.remote_blob_sha,last_sync_time=excluded.last_sync_time,local_exists=1,remote_exists=1",
+            rusqlite::params![name,sync::hash(content.as_bytes()),&resp.sha]).map_err(|e|e.to_string())?;
+    }
+    Ok(NoteData{content})
+}
+
+#[tauri::command]pub async fn upload_to_cloud(app:AppHandle,name:String)->Result<String,String>{
+    let p=safe(&root(&app)?,&name)?;
+    let bytes=fs::read(&p).map_err(|e|e.to_string())?;
+    let s=app.state::<AppState>();let c=s.config.lock().map_err(|e|e.to_string())?.clone();
+    let api=sync::client(&app).map_err(|e|e.to_string())?;
+    // 查云端 sha(存在则 PUT, 不存在则 POST)
+    let remote=api.list_dir(&c.gitee_path).await.map_err(|e|e.to_string())?;
+    let sha=remote.iter().find(|x|x.name==name).map(|x|x.sha.clone());
+    let msg=if sha.is_some(){"NoteFlow: manual upload (update)"}else{"NoteFlow: manual upload (create)"};
+    let new_sha=api.upload(&format!("{}/{}",c.gitee_path.trim_matches('/'),name),&bytes,msg,sha.as_deref()).await.map_err(|e|e.to_string())?;
+    {
+        let s2=app.state::<AppState>();let db=s2.db.lock().map_err(|e|e.to_string())?;
+        db.conn.execute("INSERT INTO sync_state(relative_path,base_hash,remote_blob_sha,last_sync_time,local_exists,remote_exists) VALUES(?1,?2,?3,strftime('%s','now'),1,1) ON CONFLICT(relative_path) DO UPDATE SET base_hash=excluded.base_hash,remote_blob_sha=excluded.remote_blob_sha,last_sync_time=excluded.last_sync_time,local_exists=1,remote_exists=1",
+            rusqlite::params![name,sync::hash(&bytes),&new_sha]).map_err(|e|e.to_string())?;
+    }
+    Ok(new_sha)
+}
+
+#[tauri::command]pub fn rename_note(app:AppHandle,relative_path:String,new_name:String)->Result<String,String>{
+    let n=new_name.trim();
+    if n.is_empty()||n.contains('/')||n.chars().any(|c|c as u32==92){return Err("文件名无效".into());}
+    let n=if Path::new(n).extension().is_some(){n.to_string()}else{format!("{n}.md")};
+    let r=root(&app)?;let old=safe(&r,&relative_path)?;let new=old.with_file_name(&n);
+    if new.exists(){return Err("目标文件名已存在".into());}
+    fs::rename(old,&new).map_err(|e|e.to_string())?;
+    let parent=Path::new(&relative_path).parent().map(|p|p.to_string_lossy().to_string()).unwrap_or_default();
+    Ok(if parent.is_empty(){n}else{format!("{parent}/{n}")})
+}
